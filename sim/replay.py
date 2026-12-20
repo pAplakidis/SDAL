@@ -2,6 +2,8 @@
 import math
 import os
 import json
+import warnings
+from contextlib import ExitStack
 from pathlib import Path
 
 import cv2
@@ -14,6 +16,7 @@ from helpers import *
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_DATA_PATH = (SCRIPT_DIR.parent / "data" / "1").resolve()
+REQUIRED_FRAME_ARRAYS = ("poses", "desires", "steering_angles", "throttles", "speeds", "imu", "gnss")
 
 # TODO: 3D display camera should follow current pose + draw only current pose frustum
 
@@ -218,11 +221,59 @@ def main():
     raise FileNotFoundError(video_path)
 
   print(f"[*] Replay data: {data_path}")
-  arrays = load_dataset(data_path)
-  try:
+  metadata_path = data_path / "metadata.json"
+  metadata = None
+  if metadata_path.exists():
+    with metadata_path.open(encoding="utf-8") as f:
+      metadata = json.load(f)
+    if not isinstance(metadata, dict) or metadata.get("status") != "complete" or metadata.get("streams_aligned") is not True:
+      raise ValueError(f"Incomplete or unaligned recording metadata: {metadata_path}")
+    count = metadata.get("frame_count")
+    if type(count) is not int or count < 0:
+      raise ValueError(f"Invalid frame_count in recording metadata: {metadata_path}")
+  with ExitStack() as stack:
+    arrays = load_dataset(data_path)
+    stack.callback(arrays["segmentation_file"].close)
+    arrays["recording_metadata"] = metadata
+    side_paths = [(data_path / f"video_{side}.hevc", data_path / f"segmentation_{side}.h5")
+                  for side in ("left", "right")]
+    present = [path.exists() for pair in side_paths for path in pair]
+    if any(present) and not all(present):
+      raise ValueError("Incomplete side view files: both left and right video and segmentation files are required")
+    arrays["side_views"] = {}
+    if all(present):
+      for side, (side_video, side_segmentation) in zip(("left", "right"), side_paths):
+        seg_file = stack.enter_context(h5py.File(side_segmentation, "r"))
+        arrays["side_views"][side] = (side_video, seg_file["labels"])
     _run_replay(video_path, arrays)
-  finally:
-    arrays["segmentation_file"].close()
+
+
+def make_view_grid(frames, labels):
+  """Compose BGR panels in left/front/right order, with raw labels below."""
+  front = frames["front"]
+  height, width = front.shape[:2]
+  scale = min(1.0, 1440 / (3 * width), 810 / (2 * height))
+  panel_size = (max(1, int(width * scale)), max(1, int(height * scale)))
+  rows = [[], []]
+  for view in ("left", "front", "right"):
+    if view in frames:
+      frame = frames[view].copy()
+      segmentation = colorize_segmentation(labels[view])
+      if frame.shape != front.shape or segmentation.shape != front.shape:
+        raise ValueError(f"View dimensions do not match front video: {view}")
+    else:
+      frame = np.zeros_like(front)
+      segmentation = np.zeros_like(front)
+    if scale < 1:
+      frame = cv2.resize(frame, panel_size, interpolation=cv2.INTER_AREA)
+      segmentation = cv2.resize(segmentation, panel_size, interpolation=cv2.INTER_NEAREST)
+    for panel, kind in ((frame, "RGB"), (segmentation, "labels")):
+      suffix = "" if view in frames else " (unavailable)"
+      cv2.putText(panel, f"{view.upper()} {kind}{suffix}", (8, 24),
+                  cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 1, cv2.LINE_AA)
+    rows[0].append(frame)
+    rows[1].append(segmentation)
+  return np.vstack([np.hstack(row) for row in rows])
 
 
 def _run_replay(video_path, arrays):
@@ -250,29 +301,63 @@ def _run_replay(video_path, arrays):
   else:
     print("[*] Rendering predicted poses: no")
 
-  cap = cv2.VideoCapture(str(video_path))
-  if not cap.isOpened():
-    raise RuntimeError(f"Could not open HEVC video: {video_path}")
-
-  total_frames = min(frame_count(cap, arrays), len(arrays["segmentation"]))
-  max_frames = os.getenv("MAX_FRAMES")
-  if max_frames is not None:
-    total_frames = min(total_frames, int(max_frames))
-  lookahead = int(os.getenv("LOOKAHEAD", DEFAULT_LOOKAHEAD))
-  print(f"[*] Total replay frames: {total_frames}")
-
   render_3d = env_bool("RENDER_3D", True)
   render_2d = env_bool("RENDER_2D", True)
-  display_3d = None
-  if render_3d:
-    display_3d = Display3D(DISPLAY_3D_W, DISPLAY_3D_H, max_frames=total_frames)
+  with ExitStack() as stack:
+    if render_2d:
+      stack.callback(cv2.destroyAllWindows)
+    views = {"front": (video_path, arrays["segmentation"]), **arrays.get("side_views", {})}
+    metadata = arrays.get("recording_metadata")
+    legacy = metadata is None and len(views) == 1
+    captures = {}
+    total_frames = len(arrays["segmentation"])
+    counts = {"segmentation": total_frames}
+    if metadata is not None and metadata["frame_count"] != total_frames:
+      raise ValueError("Recording metadata frame_count does not match segmentation")
+    for view, (path, segmentation) in views.items():
+      if len(segmentation) != total_frames:
+        raise ValueError(f"Segmentation frame count mismatch for {view}")
+      cap = cv2.VideoCapture(str(path))
+      stack.callback(cap.release)
+      if not cap.isOpened():
+        raise RuntimeError(f"Could not open HEVC video: {path}")
+      count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+      if count > 0:
+        counts[f"{view} video"] = count
+      if not legacy and count > 0 and count != total_frames:
+        raise ValueError(f"Video frame count mismatch for {view}: {count} vs {total_frames}")
+      captures[view] = cap
+    for name in REQUIRED_FRAME_ARRAYS:
+      counts[name] = len(arrays[name])
+      if not legacy and counts[name] != total_frames:
+        raise ValueError(f"Frame count mismatch for {name}")
+    if legacy:
+      if arrays.get("predicted_poses") is not None:
+        counts["predicted_poses"] = len(arrays["predicted_poses"])
+      total_frames = min(counts.values())
+      if len(set(counts.values())) > 1:
+        warnings.warn(f"Legacy front-only frame counts differ; truncating to {total_frames}: {counts}", RuntimeWarning)
+    max_frames = os.getenv("MAX_FRAMES")
+    if max_frames is not None:
+      total_frames = min(total_frames, int(max_frames))
+    lookahead = int(os.getenv("LOOKAHEAD", DEFAULT_LOOKAHEAD))
+    print(f"[*] Total replay frames: {total_frames}")
+    display_3d = None
+    if render_3d:
+      display_3d = Display3D(DISPLAY_3D_W, DISPLAY_3D_H, max_frames=total_frames)
+      stack.callback(display_3d.close)
 
-  try:
     for frame_idx in range(total_frames):
-      ret, frame = cap.read()
-      if not ret:
-        print(f"[!] Video ended at frame {frame_idx}")
-        break
+      frames = {}
+      for view, cap in captures.items():
+        ret, frame = cap.read()
+        if not ret:
+          if legacy:
+            warnings.warn(f"Legacy front-only video ended at frame {frame_idx}; truncating replay", RuntimeWarning)
+            return
+          raise ValueError(f"Video ended early for {view} at frame {frame_idx}")
+        frames[view] = frame
+      frame = frames["front"]
 
       print_frame_data(frame_idx, arrays)
 
@@ -294,20 +379,18 @@ def _run_replay(video_path, arrays):
           predicted_points = project_path_to_image(predicted_world_poses, frame_idx, lookahead, frame.shape, calibration, ground_truth_poses[frame_idx])
           frame = draw_projected_path(frame, predicted_points, line_color=(0, 0, 255), current_color=(0, 0, 180))
         frame = annotate_frame(frame, frame_idx, total_frames, arrays, pose_scale)
-        segmentation = colorize_segmentation(arrays["segmentation"][frame_idx])
-
-        cv2.imshow("CARLA HEVC", frame)
-        cv2.imshow("CARLA Segmentation", segmentation)
+        frames["front"] = frame
+        labels = {view: segmentation[frame_idx] for view, (_, segmentation) in views.items()}
+        cv2.imshow("CARLA Replay", make_view_grid(frames, labels))
         if cv2.waitKey(1) & 0xFF == ord("q"):
           break
 
       print()
-  finally:
-    cap.release()
-    if render_2d:
-      cv2.destroyAllWindows()
-    if display_3d is not None:
-      display_3d.close()
+    else:
+      if not legacy and total_frames == len(arrays["segmentation"]):
+        for view, cap in captures.items():
+          if cap.read()[0]:
+            raise ValueError(f"Video has extra frames for {view}")
 
 
 if __name__ == "__main__":
