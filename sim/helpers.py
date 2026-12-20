@@ -1,17 +1,100 @@
+import json
+import hashlib
 import math
+from pathlib import Path
 import cv2
 import numpy as np
 
-"""
-try:
-    sys.path.append(glob.glob('/opt/carla-simulator/PythonAPI/carla/dist/carla-*%d.%d-%s.egg' % (
-        sys.version_info.major,
-        sys.version_info.minor,
-        'linux-x86_64'))[0])
-except IndexError as e:
-  print("index error", e)
-"""
 import carla
+
+try:
+  from .carla_config import (
+    CAMERA_FOV_DEG,
+    CAMERA_MOUNT_RPY_DEG,
+    CAMERA_MOUNT_XYZ_M,
+  )
+except ImportError:
+  from carla_config import (
+    CAMERA_FOV_DEG,
+    CAMERA_MOUNT_RPY_DEG,
+    CAMERA_MOUNT_XYZ_M,
+  )
+
+
+# Historical SDAL clips were recorded with these camera settings before
+# per-recording calibration metadata was written.
+DEFAULT_CAMERA_CALIBRATION = {
+  "fov_deg": 70.0,
+  "mount_xyz_m": (1.8, 0.0, 1.7),
+  "mount_rpy_deg": (0.0, 0.0, 0.0),
+}
+
+
+def load_camera_calibration(data_path):
+  """Load a recording's camera calibration, or legacy SDAL defaults."""
+  calibration_path = Path(data_path) / "camera_calibration.json"
+  if not calibration_path.exists():
+    return dict(DEFAULT_CAMERA_CALIBRATION)
+
+  with calibration_path.open("r", encoding="utf-8") as calibration_file:
+    metadata = json.load(calibration_file)
+
+  def number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+      raise ValueError("expected a finite number")
+    return float(value)
+
+  def vector(value, length):
+    if not isinstance(value, list) or len(value) != length:
+      raise ValueError(f"expected an array of {length} numbers")
+    return tuple(number(item) for item in value)
+
+  try:
+    if not isinstance(metadata, dict) or not isinstance(metadata.get("vehicle_relative_mount"), dict):
+      raise ValueError("expected an object with vehicle_relative_mount")
+    mount = metadata["vehicle_relative_mount"]
+    fov = number(metadata["horizontal_fov_deg"])
+    if not 0.0 < fov < 180.0:
+      raise ValueError("horizontal_fov_deg must be between 0 and 180")
+    translation = vector(mount["translation_m"], 3)
+    rotation = vector(mount["rotation_rpy_deg"], 3)
+    if "resolution" in metadata:
+      resolution = metadata["resolution"]
+      if not isinstance(resolution, dict):
+        raise ValueError("resolution must be an object")
+      for key in ("width", "height"):
+        value = resolution[key]
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+          raise ValueError(f"resolution {key} must be a positive integer")
+    if "intrinsic_matrix" in metadata:
+      matrix = metadata["intrinsic_matrix"]
+      if not isinstance(matrix, list) or len(matrix) != 3:
+        raise ValueError("intrinsic_matrix must have three rows")
+      matrix = [vector(row, 3) for row in matrix]
+      if matrix[0][0] <= 0 or matrix[1][1] <= 0:
+        raise ValueError("intrinsic focal lengths must be positive")
+  except (KeyError, ValueError, TypeError) as error:
+    raise ValueError(f"Invalid camera calibration {calibration_path}: {error}") from error
+
+  return {"fov_deg": fov, "mount_xyz_m": translation, "mount_rpy_deg": rotation}
+
+
+def file_sha256(path):
+  digest = hashlib.sha256()
+  with Path(path).open("rb") as source:
+    for chunk in iter(lambda: source.read(1024 * 1024), b""):
+      digest.update(chunk)
+  return digest.hexdigest()
+
+
+def prediction_source_fingerprints(data_path):
+  """Fingerprint every recording input used to produce predictions."""
+  path = Path(data_path)
+  names = ("poses.npy", "steering_angles.npy", "speeds.npy", "imu.npy", "gnss.npy", "video.hevc")
+  fingerprints = {name: file_sha256(path / name) for name in names}
+  calibration = path / "camera_calibration.json"
+  fingerprints[calibration.name] = file_sha256(calibration) if calibration.exists() else None
+  return fingerprints
 
 
 DESIRE = {
@@ -41,13 +124,13 @@ Town11	A Large Map that is undecorated. Serves as a proof of concept for the Lar
 Town12	A Large Map with numerous different regions, including high-rise, residential and rural environments.
 """
 MAPS = [
-  "Town01",
-  "Town02",
-  "Town03",
-  "Town04",
-  "Town05",
-  "Town06",
-  "Town07"
+  "Town01_Opt",
+  "Town02_Opt",
+  "Town03_Opt",
+  "Town04_Opt",
+  "Town05_Opt",
+  "Town06_Opt",
+  "Town07_Opt"
 ]
 
 WEATHERS = {
@@ -92,6 +175,7 @@ def render_img(img):
 
 
 def euler_to_rotation_matrix(roll_deg, pitch_deg, yaw_deg):
+  """Standard Rz(yaw) Ry(pitch) Rx(roll), with angles in degrees."""
   roll = math.radians(float(roll_deg))
   pitch = math.radians(float(pitch_deg))
   yaw = math.radians(float(yaw_deg))
@@ -118,12 +202,35 @@ def euler_to_rotation_matrix(roll_deg, pitch_deg, yaw_deg):
   return rz @ ry @ rx
 
 
+def carla_euler_to_rotation_matrix(roll_deg, pitch_deg, yaw_deg):
+  """CARLA RPY in degrees: Rz(yaw) Ry(-pitch) Rx(-roll)."""
+  return euler_to_rotation_matrix(-float(roll_deg), -float(pitch_deg), yaw_deg)
+
+
+def rotation_matrix_to_carla_rpy(rotation):
+  rotation = np.asarray(rotation, dtype=np.float64)
+  pitch = math.asin(float(np.clip(-rotation[2, 0], -1.0, 1.0)))
+  if abs(math.cos(pitch)) > 1e-8:
+    roll = math.atan2(rotation[2, 1], rotation[2, 2])
+    yaw = math.atan2(rotation[1, 0], rotation[0, 0])
+  else:
+    roll = 0.0
+    yaw = math.atan2(-rotation[0, 1], rotation[1, 1])
+  return np.degrees([-roll, -pitch, yaw])
+
+
+def display_rotation(rotation):
+  # Frustum geometry faces -Z, with +Y up and +X right.
+  world_to_display = np.array([[1., 0., 0.], [0., 0., 1.], [0., -1., 0.]])
+  frustum_to_vehicle = np.array([[0., 0., -1.], [1., 0., 0.], [0., 1., 0.]])
+  return world_to_display @ rotation @ frustum_to_vehicle
+
+
 DISPLAY_3D_W = 960
 DISPLAY_3D_H = 540
 TARGET_PATH_EXTENT = 50.0
 DEFAULT_LOOKAHEAD = 200
-CAMERA_FOV_DEG = 70.0
-CAMERA_OFFSET_CARLA = np.array([1.8, 0.0, 1.7], dtype=np.float64)
+CAMERA_OFFSET_CARLA = np.asarray(CAMERA_MOUNT_XYZ_M, dtype=np.float64)
 
 
 def normalize_poses(raw_poses, target_extent=TARGET_PATH_EXTENT):
@@ -139,7 +246,7 @@ def normalize_poses(raw_poses, target_extent=TARGET_PATH_EXTENT):
   display_poses = []
   for pose_row, position in zip(raw_poses, display_path):
     transform = np.eye(4)
-    transform[:3, :3] = euler_to_rotation_matrix(pose_row[3], pose_row[4], pose_row[5])
+    transform[:3, :3] = display_rotation(carla_euler_to_rotation_matrix(pose_row[3], pose_row[4], pose_row[5]))
     transform[:3, 3] = position
     display_poses.append(transform)
 

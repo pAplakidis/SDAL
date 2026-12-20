@@ -1,3 +1,5 @@
+import json
+import math
 import os
 import random
 from tqdm import trange
@@ -5,6 +7,7 @@ from queue import Queue, Empty
 
 import carla
 import cv2
+import h5py
 import numpy as np
 
 from carla_config import *
@@ -40,7 +43,8 @@ PLOG_IMU = os.path.join(OUT_PATH, "imu.npy")
 PLOG_GNSS = os.path.join(OUT_PATH, "gnss.npy")
 
 VIDEO_PATH = os.path.join(OUT_PATH, "video.hevc")
-SEGMENTATION_PATH = os.path.join(OUT_PATH, "segmentation.npy")
+SEGMENTATION_PATH = os.path.join(OUT_PATH, "segmentation.h5")
+CAMERA_CALIBRATION_PATH = os.path.join(OUT_PATH, "camera_calibration.json")
 
 
 actor_list = []
@@ -100,6 +104,8 @@ def spawn_traffic(world, traffic_manager):
 def spawn_pedestrians(client, world):
   blueprint_library = world.get_blueprint_library()
   walker_blueprints = blueprint_library.filter("walker.pedestrian.*")
+  # Allows some pedestrians to cross roads.
+  world.set_pedestrians_cross_factor(0.1)
 
   walker_spawn_points = []
   for _ in range(N_PEDESTRIANS):
@@ -166,8 +172,6 @@ def spawn_pedestrians(client, world):
       controller.go_to_location(destination)
     controller.set_max_speed(random.uniform(1.0, 2.0))
 
-  # Allows some pedestrians to cross roads.
-  world.set_pedestrians_cross_factor(0.1)
   print(f"[*] Spawned {len(walkers)} pedestrians with {len(walker_controllers)} controllers")
 
 
@@ -179,13 +183,13 @@ def configure_vehicle_physics(vehicle):
   # Do NOT replace the WheelPhysicsControl objects completely.
   # Keep their existing radius, damping, brake values, etc.
   for wheel in physics_control.wheels:
-    wheel.tire_friction = 5.0
+    wheel.friction_force_multiplier = 5.0
 
   physics_control.torque_curve = [
     carla.Vector2D(20.0, 500.0),
     carla.Vector2D(5000.0, 500.0),
   ]
-  physics_control.gear_switch_time = 0.0
+  physics_control.gear_change_time = 0.0
   vehicle.apply_physics_control(physics_control)
 
 
@@ -226,9 +230,15 @@ def spawn_sensors(world, vehicle):
 
   camera_transform = carla.Transform(
     carla.Location(
-      x=1.8,
-      z=1.7,
-    )
+      x=CAMERA_MOUNT_XYZ_M[0],
+      y=CAMERA_MOUNT_XYZ_M[1],
+      z=CAMERA_MOUNT_XYZ_M[2],
+    ),
+    carla.Rotation(
+      roll=CAMERA_MOUNT_RPY_DEG[0],
+      pitch=CAMERA_MOUNT_RPY_DEG[1],
+      yaw=CAMERA_MOUNT_RPY_DEG[2],
+    ),
   )
 
   aux_transform = carla.Transform(
@@ -242,7 +252,7 @@ def spawn_sensors(world, vehicle):
   camera_bp = bp_lib.find("sensor.camera.rgb")
   camera_bp.set_attribute("image_size_x", str(IMG_WIDTH))
   camera_bp.set_attribute("image_size_y", str(IMG_HEIGHT))
-  camera_bp.set_attribute("fov", "70")
+  camera_bp.set_attribute("fov", str(CAMERA_FOV_DEG))
   # camera_bp.set_attribute("sensor_tick", str(FIXED_DELTA_SECONDS))
   camera_bp.set_attribute("sensor_tick", "0.0")
   camera = world.spawn_actor(camera_bp, camera_transform, attach_to=vehicle)
@@ -254,17 +264,34 @@ def spawn_sensors(world, vehicle):
   segmentation_bp = bp_lib.find("sensor.camera.semantic_segmentation")
   segmentation_bp.set_attribute("image_size_x", str(IMG_WIDTH))
   segmentation_bp.set_attribute("image_size_y", str(IMG_HEIGHT))
-  segmentation_bp.set_attribute("fov", "70")
+  segmentation_bp.set_attribute("fov", str(CAMERA_FOV_DEG))
   segmentation_bp.set_attribute("sensor_tick", "0.0")
   segmentation_camera = world.spawn_actor(segmentation_bp, camera_transform, attach_to=vehicle)
   segmentation_camera.listen(segmentation_queue.put)
   actor_list.append(segmentation_camera)
   print("[*] Segmentation camera spawned")
 
+  calibration = {
+    "resolution": {"width": IMG_WIDTH, "height": IMG_HEIGHT},
+    "horizontal_fov_deg": CAMERA_FOV_DEG,
+    "intrinsic_matrix": [
+      [CAMERA_FOCAL_LENGTH_PX, 0.0, IMG_WIDTH / 2.0],
+      [0.0, CAMERA_FOCAL_LENGTH_PX, IMG_HEIGHT / 2.0],
+      [0.0, 0.0, 1.0],
+    ],
+    "vehicle_relative_mount": {
+      "translation_m": list(CAMERA_MOUNT_XYZ_M),
+      "rotation_rpy_deg": list(CAMERA_MOUNT_RPY_DEG),
+    },
+  }
+  with open(CAMERA_CALIBRATION_PATH, "w", encoding="utf-8") as calibration_file:
+    json.dump(calibration, calibration_file, indent=2)
+    calibration_file.write("\n")
+
   # IMU
   imu_bp = bp_lib.find("sensor.other.imu")
   # imu_bp.set_attribute("sensor_tick", str(FIXED_DELTA_SECONDS))
-  imu_bp.set_attribute("sensor_tick", "0.0.")
+  imu_bp.set_attribute("sensor_tick", "0.0")
   imu = world.spawn_actor(imu_bp, aux_transform, attach_to=vehicle)
   imu.listen(imu_queue.put)
   actor_list.append(imu)
@@ -309,10 +336,13 @@ def init_carla():
   settings.fixed_delta_seconds = FIXED_DELTA_SECONDS
   world.apply_settings(settings)
 
+  # Advance simulation time so weather settles without blocking synchronous mode.
+  for _ in range(math.ceil(7.0 / FIXED_DELTA_SECONDS)):
+    world.tick()
+
   traffic_manager = client.get_trafficmanager()
   traffic_manager.set_synchronous_mode(True)
   traffic_manager.set_global_distance_to_leading_vehicle(2.5)
-  traffic_manager.set_respawn_dormant_vehicles(True)
 
   print("[*] Synchronous simulation enabled")
 
@@ -363,79 +393,99 @@ def mainloop(world, vehicle, traffic_manager, camera_queue, segmentation_queue, 
   gnss_data = []
 
   total_frames = int(REC_TIME / FIXED_DELTA_SECONDS)
-  segmentation_data = np.lib.format.open_memmap(
-    SEGMENTATION_PATH,
-    mode="w+",
-    dtype=np.uint8,
-    shape=(total_frames, IMG_HEIGHT, IMG_WIDTH),
-  )
+  segmentation_file = h5py.File(SEGMENTATION_PATH, "w")
+  try:
+    segmentation_data = segmentation_file.create_dataset(
+      "labels",
+      shape=(0, IMG_HEIGHT, IMG_WIDTH),
+      maxshape=(None, IMG_HEIGHT, IMG_WIDTH),
+      dtype=np.uint8,
+      chunks=(1, IMG_HEIGHT, IMG_WIDTH),
+      compression="gzip",
+      compression_opts=4,
+      shuffle=True,
+    )
+  except BaseException:
+    segmentation_file.close()
+    raise
   print(f"[*] Recording {REC_TIME}s = {total_frames} frames at {FPS} FPS")
-  for frame_index in (t := trange(total_frames)):
-    # Advance the entire simulation exactly one fixed step.
-    carla_frame = world.tick()
+  completed_frames = 0
+  try:
+    for frame_index in (t := trange(total_frames)):
+      # Advance the entire simulation exactly one fixed step.
+      carla_frame = world.tick()
 
-    # Get data generated by THAT simulation frame.
-    image = get_sensor_for_frame(camera_queue, carla_frame)
-    segmentation_image = get_sensor_for_frame(segmentation_queue, carla_frame)
-    imu = get_sensor_for_frame(imu_queue, carla_frame)
-    gnss = get_sensor_for_frame(gnss_queue, carla_frame)
-    frame = carla_image_to_bgr(image)
-    segmentation_data[frame_index] = carla_segmentation_to_labels(segmentation_image)
+      # Get data generated by THAT simulation frame.
+      image = get_sensor_for_frame(camera_queue, carla_frame)
+      segmentation_image = get_sensor_for_frame(segmentation_queue, carla_frame)
+      imu = get_sensor_for_frame(imu_queue, carla_frame)
+      gnss = get_sensor_for_frame(gnss_queue, carla_frame)
+      frame = carla_image_to_bgr(image)
+      segmentation_data.resize(frame_index + 1, axis=0)
+      segmentation_data[frame_index] = carla_segmentation_to_labels(segmentation_image)
+      segmentation_file.flush()
+      completed_frames += 1
 
-    # Video
-    video_writer.write(frame)
-    if RENDER:
-      render_img(frame)
+      # Video
+      video_writer.write(frame)
+      if RENDER:
+        render_img(frame)
 
-    # Vehicle state
-    transform = vehicle.get_transform()
-    location = transform.location
-    rotation = transform.rotation
-    control = vehicle.get_control()
-    desire = get_desire(vehicle)
-    speed = get_speed(vehicle)
-    poses.append([
-      location.x,
-      location.y,
-      location.z,
-      rotation.roll,
-      rotation.pitch,
-      rotation.yaw,
-    ])
+      # Vehicle state
+      transform = vehicle.get_transform()
+      location = transform.location
+      rotation = transform.rotation
+      control = vehicle.get_control()
+      desire = get_desire(vehicle)
+      speed = get_speed(vehicle)
+      poses.append([
+        location.x,
+        location.y,
+        location.z,
+        rotation.roll,
+        rotation.pitch,
+        rotation.yaw,
+      ])
 
-    desires.append(desire)
-    steering_angles.append(control.steer)
-    throttles.append(control.throttle)
-    speeds.append(speed)
+      desires.append(desire)
+      steering_angles.append(control.steer)
+      throttles.append(control.throttle)
+      speeds.append(speed)
 
-    # IMU
-    imu_data.append([
-      imu.accelerometer.x,
-      imu.accelerometer.y,
-      imu.accelerometer.z,
-      imu.gyroscope.x,
-      imu.gyroscope.y,
-      imu.gyroscope.z,
-      imu.compass,
-    ])
+      # IMU
+      imu_data.append([
+        imu.accelerometer.x,
+        imu.accelerometer.y,
+        imu.accelerometer.z,
+        imu.gyroscope.x,
+        imu.gyroscope.y,
+        imu.gyroscope.z,
+        imu.compass,
+      ])
 
-    # GNSS
-    gnss_data.append([
-      gnss.latitude,
-      gnss.longitude,
-      gnss.altitude,
-    ])
+      # GNSS
+      gnss_data.append([
+        gnss.latitude,
+        gnss.longitude,
+        gnss.altitude,
+      ])
 
-    if frame_index % FPS == 0:
-      t.set_description(
-        f"CARLA frame {carla_frame} "
-        f"| speed={speed:.2f} m/s "
-        f"| steer={control.steer:.3f} "
-        f"| throttle={control.throttle:.3f} "
-        f"| desire={DESIRE[desire]}"
-      )
-
-  segmentation_data.flush()
+      if frame_index % FPS == 0:
+        t.set_description(
+          f"CARLA frame {carla_frame} "
+          f"| speed={speed:.2f} m/s "
+          f"| steer={control.steer:.3f} "
+          f"| throttle={control.throttle:.3f} "
+          f"| desire={DESIRE[desire]}"
+        )
+  except BaseException:
+    segmentation_data.resize(completed_frames, axis=0)
+    raise
+  finally:
+    try:
+      segmentation_file.flush()
+    finally:
+      segmentation_file.close()
 
   return {
     "poses": np.asarray(poses, dtype=np.float32),

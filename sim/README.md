@@ -3,7 +3,7 @@
 ## Setup
 
 1. Create/activate venv.
-2. Install base deps:
+2. From repository root, install base deps (including vendored CARLA wheel):
 
 ```bash
 python -m pip install -r requirements.txt
@@ -15,8 +15,9 @@ python -m pip install -r requirements.txt
 python -m pip install scipy scikit-image
 ```
 
-4. Install CARLA 0.9.16 Python API/egg and start CARLA server.
-5. Run commands from `sim/` unless noted otherwise.
+4. Install CARLA 1.0 server under `$HOME/CARLA_1.0` or set `CARLA_ROOT` to its install directory.
+   Vendored Python API wheel targets CPython 3.12 on Linux x86_64.
+5. Run collection commands from `sim/` unless noted otherwise.
 
 ## Data Collection
 
@@ -29,7 +30,7 @@ Start CARLA server:
 Collect dataset:
 
 ```bash
-OUT_PATH="../collected_data/1/" MAP=0 WEATHER=CloudyNoon RENDER=0 ./carla_collector.py
+OUT_PATH="../data/1/" MAP=0 WEATHER=CloudyNoon RENDER=0 ./carla_collector.py
 ```
 
 Collector writes:
@@ -42,7 +43,8 @@ Collector writes:
 - `speeds.npy`
 - `imu.npy`
 - `gnss.npy`
-- `segmentation.npy`
+- `segmentation.h5`
+- `camera_calibration.json` (resolution, intrinsics, and vehicle-relative camera mount)
 
 Batch run:
 

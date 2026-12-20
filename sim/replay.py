@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
 import math
 import os
+import json
 from pathlib import Path
 
 import cv2
+import h5py
 import numpy as np
 
 from display3d import Display3D
@@ -41,7 +43,24 @@ def load_optional_array(data_path, filename, mmap_mode=None):
 
 
 def load_dataset(data_path):
-  return {
+  prediction_path = data_path / "predicted_poses.npy"
+  if prediction_path.exists():
+    metadata_path = data_path / "predicted_poses.json"
+    if not metadata_path.exists():
+      raise ValueError(f"Unlabeled legacy predictions: regenerate {prediction_path} with post_process_clip.py")
+    with metadata_path.open(encoding="utf-8") as f:
+      metadata = json.load(f)
+    try:
+      valid = (metadata.get("version") == 2
+               and metadata.get("frame") == "initial_vehicle_carla"
+               and metadata.get("rotation") == "carla_rpy_deg"
+               and metadata.get("sha256") == file_sha256(prediction_path)
+               and metadata.get("sources") == prediction_source_fingerprints(data_path))
+    except OSError:
+      valid = False
+    if not valid:
+      raise ValueError(f"Invalid or mismatched prediction metadata: regenerate {prediction_path}")
+  arrays = {
     "poses": load_required_array(data_path, "poses.npy"),
     "predicted_poses": load_optional_array(data_path, "predicted_poses.npy"),
     "desires": load_required_array(data_path, "desires.npy"),
@@ -50,23 +69,30 @@ def load_dataset(data_path):
     "speeds": load_required_array(data_path, "speeds.npy"),
     "imu": load_required_array(data_path, "imu.npy"),
     "gnss": load_required_array(data_path, "gnss.npy"),
-    "segmentation": load_required_array(data_path, "segmentation.npy", mmap_mode="r"),
+    "camera_calibration": load_camera_calibration(data_path),
   }
+  segmentation_file = h5py.File(data_path / "segmentation.h5", "r")
+  try:
+    arrays["segmentation_file"] = segmentation_file
+    arrays["segmentation"] = segmentation_file["labels"]
+  except Exception:
+    segmentation_file.close()
+    raise
+  return arrays
 
 
 def pose_stream_from_zero_start(local_poses, reference_poses):
   local_poses = np.asarray(local_poses, dtype=np.float32)
   reference_poses = np.asarray(reference_poses, dtype=np.float32)
   raw_poses = local_poses.copy()
-  initial_rot = euler_to_rotation_matrix(
+  initial_rot = carla_euler_to_rotation_matrix(
     reference_poses[0, 3],
     reference_poses[0, 4],
     reference_poses[0, 5],
   )
   raw_poses[:, :3] = local_poses[:, :3] @ initial_rot.T + reference_poses[0, :3]
-  raw_poses[:, 3] = local_poses[:, 3] + reference_poses[0, 3]
-  raw_poses[:, 4] = local_poses[:, 4] + reference_poses[0, 4]
-  raw_poses[:, 5] = local_poses[:, 5] + reference_poses[0, 5]
+  for i, pose in enumerate(local_poses):
+    raw_poses[i, 3:6] = rotation_matrix_to_carla_rpy(initial_rot @ carla_euler_to_rotation_matrix(*pose[3:6]))
   return raw_poses
 
 
@@ -79,25 +105,29 @@ def display_poses_from_reference(raw_poses, reference_pose, scale):
   display_poses = []
   for pose_row, position in zip(raw_poses, display_path):
     transform = np.eye(4)
-    transform[:3, :3] = euler_to_rotation_matrix(pose_row[3], pose_row[4], pose_row[5])
+    transform[:3, :3] = display_rotation(carla_euler_to_rotation_matrix(pose_row[3], pose_row[4], pose_row[5]))
     transform[:3, 3] = position
     display_poses.append(transform)
   return np.asarray(display_poses), display_path
 
 
-def project_path_to_image(raw_poses, frame_idx, lookahead, image_shape):
+def project_path_to_image(raw_poses, frame_idx, lookahead, image_shape, calibration=None, camera_pose=None):
+  if calibration is None:
+    calibration = DEFAULT_CAMERA_CALIBRATION
   height, width = image_shape[:2]
   end_idx = min(len(raw_poses), frame_idx + lookahead)
   if end_idx <= frame_idx:
     return np.zeros((0, 2), dtype=np.int32)
 
-  pose = raw_poses[frame_idx]
+  pose = raw_poses[frame_idx] if camera_pose is None else camera_pose
   vehicle_position = pose[:3].astype(np.float64)
-  vehicle_rotation = euler_to_rotation_matrix(pose[3], pose[4], pose[5])
-  camera_position = vehicle_position + vehicle_rotation @ CAMERA_OFFSET_CARLA
+  vehicle_rotation = carla_euler_to_rotation_matrix(pose[3], pose[4], pose[5])
+  mount_xyz = np.asarray(calibration["mount_xyz_m"], dtype=np.float64)
+  camera_position = vehicle_position + vehicle_rotation @ mount_xyz
 
   path_world = raw_poses[frame_idx:end_idx, :3].astype(np.float64)
-  path_camera = (path_world - camera_position) @ vehicle_rotation
+  camera_rotation = carla_euler_to_rotation_matrix(*calibration["mount_rpy_deg"])
+  path_camera = (path_world - camera_position) @ vehicle_rotation @ camera_rotation
 
   depth = path_camera[:, 0]
   valid = depth > 0.1
@@ -106,7 +136,7 @@ def project_path_to_image(raw_poses, frame_idx, lookahead, image_shape):
 
   path_camera = path_camera[valid]
   depth = depth[valid]
-  fx, fy, cx, cy = camera_intrinsics(width, height, CAMERA_FOV_DEG)
+  fx, fy, cx, cy = camera_intrinsics(width, height, calibration["fov_deg"])
   image_points = np.column_stack((
     fx * (path_camera[:, 1] / depth) + cx,
     cy - fy * (path_camera[:, 2] / depth),
@@ -181,7 +211,7 @@ def annotate_frame(frame, frame_idx, total_frames, arrays, pose_scale):
   return frame
 
 
-if __name__ == "__main__":
+def main():
   data_path = resolve_data_path()
   video_path = data_path / "video.hevc"
   if not video_path.exists():
@@ -189,7 +219,15 @@ if __name__ == "__main__":
 
   print(f"[*] Replay data: {data_path}")
   arrays = load_dataset(data_path)
+  try:
+    _run_replay(video_path, arrays)
+  finally:
+    arrays["segmentation_file"].close()
+
+
+def _run_replay(video_path, arrays):
   ground_truth_poses = arrays["poses"]
+  calibration = arrays.get("camera_calibration", DEFAULT_CAMERA_CALIBRATION)
   predicted_world_poses = None
   if arrays["predicted_poses"] is not None:
     predicted_count = min(len(arrays["predicted_poses"]), len(ground_truth_poses))
@@ -216,7 +254,7 @@ if __name__ == "__main__":
   if not cap.isOpened():
     raise RuntimeError(f"Could not open HEVC video: {video_path}")
 
-  total_frames = frame_count(cap, arrays)
+  total_frames = min(frame_count(cap, arrays), len(arrays["segmentation"]))
   max_frames = os.getenv("MAX_FRAMES")
   if max_frames is not None:
     total_frames = min(total_frames, int(max_frames))
@@ -250,10 +288,10 @@ if __name__ == "__main__":
           )
 
       if render_2d:
-        gt_points = project_path_to_image(ground_truth_poses, frame_idx, lookahead, frame.shape)
+        gt_points = project_path_to_image(ground_truth_poses, frame_idx, lookahead, frame.shape, calibration)
         frame = draw_projected_path(frame, gt_points, line_color=(0, 255, 0), current_color=(0, 180, 0))
         if predicted_world_poses is not None and frame_idx < len(predicted_world_poses):
-          predicted_points = project_path_to_image(predicted_world_poses, frame_idx, lookahead, frame.shape)
+          predicted_points = project_path_to_image(predicted_world_poses, frame_idx, lookahead, frame.shape, calibration, ground_truth_poses[frame_idx])
           frame = draw_projected_path(frame, predicted_points, line_color=(0, 0, 255), current_color=(0, 0, 180))
         frame = annotate_frame(frame, frame_idx, total_frames, arrays, pose_scale)
         segmentation = colorize_segmentation(arrays["segmentation"][frame_idx])
@@ -270,3 +308,7 @@ if __name__ == "__main__":
       cv2.destroyAllWindows()
     if display_3d is not None:
       display_3d.close()
+
+
+if __name__ == "__main__":
+  main()

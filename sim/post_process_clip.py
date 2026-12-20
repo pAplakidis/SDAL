@@ -11,12 +11,21 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
   sys.path.insert(0, str(REPO_ROOT))
 
-from carla_config import FIXED_DELTA_SECONDS, IMG_WIDTH, IMG_HEIGHT
+from carla_config import (
+  FIXED_DELTA_SECONDS,
+  IMG_WIDTH,
+  IMG_HEIGHT,
+)
 from helpers import *
 from display3d import Display3D
 from utils.coordinates import LocalCoord
 from sensor_fusion import PoseEKF, compute_pose_metrics, pose_to_display_transform
-from visual_odometry import VisualOdometry, draw_keypoints, draw_optical_flow
+from visual_odometry import (
+  VisualOdometry,
+  draw_keypoints,
+  draw_optical_flow,
+)
+from sensor_fusion.ekf import euler_to_rotation_matrix_rad, integrate_body_rotation
 
 
 DATA_PATH = os.getenv("DATA_PATH", None)
@@ -60,7 +69,8 @@ def load_data(path):
     "speeds": load_array(speeds_path),
     "poses": load_array(poses_path),
     "imu": load_array(imu_path),
-    "gnss": load_array(gnss_path)
+    "gnss": load_array(gnss_path),
+    "camera_calibration": load_camera_calibration(path),
   }
 
 def print_frame_data(frame_idx, arrays):
@@ -82,11 +92,10 @@ def wrap_angle_deg(angle_deg):
 def zero_start_pose_stream(raw_poses):
   raw_poses = np.asarray(raw_poses, dtype=np.float32)
   zeroed = raw_poses.copy()
-  initial_rot = euler_to_rotation_matrix(zeroed[0, 3], zeroed[0, 4], zeroed[0, 5])
+  initial_rot = carla_euler_to_rotation_matrix(zeroed[0, 3], zeroed[0, 4], zeroed[0, 5])
   zeroed[:, :3] = (zeroed[:, :3] - zeroed[0, :3]) @ initial_rot
-  zeroed[:, 3] = np.vectorize(wrap_angle_deg)(zeroed[:, 3] - zeroed[0, 3])
-  zeroed[:, 4] = np.vectorize(wrap_angle_deg)(zeroed[:, 4] - zeroed[0, 4])
-  zeroed[:, 5] = np.vectorize(wrap_angle_deg)(zeroed[:, 5] - zeroed[0, 5])
+  for i, pose in enumerate(raw_poses):
+    zeroed[i, 3:6] = rotation_matrix_to_carla_rpy(initial_rot.T @ carla_euler_to_rotation_matrix(*pose[3:6]))
   return zeroed
 
 
@@ -94,7 +103,7 @@ def gnss_poses_from_measurements(gnss_data, reference_pose):
   gnss_data = np.asarray(gnss_data, dtype=np.float64)
   converter = LocalCoord.from_geodetic(gnss_data[0])
   ned_positions = converter.geodetic2ned(gnss_data)
-  carla_positions = np.column_stack((ned_positions[:, 1], ned_positions[:, 0], -ned_positions[:, 2]))
+  carla_positions = np.column_stack((ned_positions[:, 1], -ned_positions[:, 0], -ned_positions[:, 2]))
 
   gnss_poses = np.zeros((len(gnss_data), 6), dtype=np.float32)
   gnss_poses[:, :3] = carla_positions.astype(np.float32)
@@ -131,7 +140,7 @@ def pose_from_odometry(curr_pose, steering_angle, speed_mps, dt):
   return np.array([next_x, next_y, z, roll, pitch, np.rad2deg(next_yaw)], dtype=np.float32)
 
 
-def imu_pose_from_measurement(curr_pose, curr_velocity, imu, dt):
+def imu_pose_from_measurement(curr_pose, curr_velocity, imu, dt, gravity_direction=None):
   curr_pose = np.asarray(curr_pose, dtype=np.float64)
   curr_velocity = np.asarray(curr_velocity, dtype=np.float64)
 
@@ -139,15 +148,14 @@ def imu_pose_from_measurement(curr_pose, curr_velocity, imu, dt):
   gyro = np.asarray([imu[3], imu[4], imu[5]], dtype=np.float64)
   accel_body = np.asarray([imu[0], imu[1], imu[2]], dtype=np.float64)
 
-  if np.linalg.norm(accel_body) > IMU_ACCEL_MAX_MPS2:
-    accel_body = np.zeros(3, dtype=np.float64)
-
-  roll_deg = wrap_angle_deg(roll_deg + np.rad2deg(gyro[0] * dt))
-  pitch_deg = wrap_angle_deg(pitch_deg + np.rad2deg(gyro[1] * dt))
-  yaw_deg = wrap_angle_deg(yaw_deg + np.rad2deg(gyro[2] * dt))
-
-  world_accel = euler_to_rotation_matrix(roll_deg, pitch_deg, yaw_deg).dot(accel_body)
-  world_accel[2] -= IMU_GRAVITY_MPS2
+  rotation = carla_euler_to_rotation_matrix(roll_deg, pitch_deg, yaw_deg)
+  rotation = integrate_body_rotation(rotation, gyro, dt)
+  roll_deg, pitch_deg, yaw_deg = rotation_matrix_to_carla_rpy(rotation)
+  if gravity_direction is None:
+    gravity_direction = np.array([0., 0., 1.])
+  world_accel = np.zeros(3)
+  if np.isfinite(accel_body).all() and np.linalg.norm(accel_body) <= IMU_ACCEL_MAX_MPS2:
+    world_accel = rotation @ accel_body - IMU_GRAVITY_MPS2 * gravity_direction
   next_velocity = curr_velocity + world_accel * dt
   next_position = curr_pose[:3] + next_velocity * dt
 
@@ -164,7 +172,7 @@ def imu_pose_from_measurement(curr_pose, curr_velocity, imu, dt):
   )
 
 
-def imu_poses_from_measurements(imu_data, dt):
+def imu_poses_from_measurements(imu_data, dt, gravity_direction=None):
   imu_poses = np.zeros((len(imu_data), 6), dtype=np.float32)
   velocity = np.zeros(3, dtype=np.float64)
   for frame_idx in range(1, len(imu_poses)):
@@ -173,8 +181,27 @@ def imu_poses_from_measurements(imu_data, dt):
       velocity,
       imu_data[frame_idx],
       dt,
+      gravity_direction,
     )
   return imu_poses
+
+
+def camera_pose_to_vehicle_pose(camera_pose, calibration=None):
+  """Convert VO camera-relative pose to vehicle-relative pose via rigid extrinsics."""
+  if calibration is None:
+    calibration = DEFAULT_CAMERA_CALIBRATION
+  camera_pose = np.asarray(camera_pose, dtype=np.float64)
+  mount = np.eye(4, dtype=np.float64)
+  mount[:3, :3] = carla_euler_to_rotation_matrix(*calibration["mount_rpy_deg"])
+  mount[:3, 3] = calibration["mount_xyz_m"]
+
+  # VO already maps CV axes to forward/right/up, and returns standard Euler angles.
+  vo_transform = np.eye(4, dtype=np.float64)
+  vo_transform[:3, :3] = euler_to_rotation_matrix_rad(*np.radians(camera_pose[3:6]))
+  vo_transform[:3, 3] = camera_pose[:3]
+  vehicle_transform = mount @ vo_transform @ np.linalg.inv(mount)
+  rpy = rotation_matrix_to_carla_rpy(vehicle_transform[:3, :3])
+  return np.concatenate((vehicle_transform[:3, 3], rpy)).astype(np.float32)
 
 
 def odometry_from_controls(steering_angles, speeds_mps, dt):
@@ -191,6 +218,7 @@ def odometry_from_controls(steering_angles, speeds_mps, dt):
 
 if __name__ == "__main__":
   print(f"[*] Replay data: {DATA_PATH}")
+  source_fingerprints = prediction_source_fingerprints(DATA_PATH)
   data = load_data(DATA_PATH)
 
   cap = cv2.VideoCapture(data["video_path"])
@@ -205,6 +233,7 @@ if __name__ == "__main__":
   print(f"[*] Total replay frames: {total_frames}")
 
   ground_truth_poses = zero_start_pose_stream(data["poses"])
+  gravity_direction = carla_euler_to_rotation_matrix(*data["poses"][0, 3:6]).T @ np.array([0., 0., 1.])
   display_poses, display_path, pose_scale = normalize_poses(ground_truth_poses)
   print(f"[*] Pose scale: {pose_scale:.6f} display units per CARLA unit")
 
@@ -212,7 +241,7 @@ if __name__ == "__main__":
   odometry_display_poses, odometry_display_path, odometry_pose_scale = normalize_poses(odometry_poses)
   print(f"[*] Odometry pose scale: {odometry_pose_scale:.6f} display units per odometry unit")
 
-  imu_poses = zero_start_pose_stream(imu_poses_from_measurements(data["imu"], ODOMETRY_DT))
+  imu_poses = imu_poses_from_measurements(data["imu"], ODOMETRY_DT, gravity_direction)
   imu_display_poses, imu_display_path, imu_pose_scale = normalize_poses(imu_poses)
   print(f"[*] IMU pose scale: {imu_pose_scale:.6f} display units per IMU unit")
 
@@ -229,6 +258,7 @@ if __name__ == "__main__":
     ODOMETRY_MAX_STEER_DEG,
     IMU_GRAVITY_MPS2,
     IMU_ACCEL_MAX_MPS2,
+    gravity_direction,
   )
 
   if VO_ENABLED:
@@ -236,7 +266,7 @@ if __name__ == "__main__":
     video_height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
     if video_width <= 0 or video_height <= 0:
       video_width, video_height = IMG_WIDTH, IMG_HEIGHT
-    fx, fy, cx, cy = camera_intrinsics(video_width, video_height, CAMERA_FOV_DEG)
+    fx, fy, cx, cy = camera_intrinsics(video_width, video_height, data["camera_calibration"]["fov_deg"])
     camera_matrix = np.array([
       [fx, 0.0, cx],
       [0.0, fy, cy],
@@ -271,12 +301,14 @@ if __name__ == "__main__":
 
       if VO_ENABLED:
         speed = None if frame_idx == 0 else data["speeds"][frame_idx - 1]
-        vo_pose, vo_debug = vo.step(frame, speed_mps=speed, dt=ODOMETRY_DT)
+        vo_camera_pose, vo_debug = vo.step(frame, speed_mps=speed, dt=ODOMETRY_DT)
+        vo_pose = camera_pose_to_vehicle_pose(vo_camera_pose, data["camera_calibration"])
         vo_display_poses.append(pose_to_display_transform(vo_pose, pose_scale))
         frame = draw_optical_flow(frame, vo_debug["flow_prev"], vo_debug["flow_curr"], line_color=(255, 0, 0), point_color=(0, 255, 255))
         frame = draw_keypoints(frame, vo_debug["keypoints"], color=(0, 255, 255), radius=2)
 
-      ekf.predict(data["steers"][frame_idx], data["speeds"][frame_idx], data["imu"][frame_idx])
+      if frame_idx > 0:
+        ekf.predict(data["steers"][frame_idx - 1], data["speeds"][frame_idx - 1], data["imu"][frame_idx])
       ekf.update_gnss(gnss_poses[frame_idx])
       if VO_ENABLED and vo_debug["inliers"] >= VO_MIN_INLIERS:
         ekf.update_visual_odometry(vo_pose)
@@ -314,7 +346,15 @@ if __name__ == "__main__":
   metrics = compute_pose_metrics(predicted_poses, ground_truth_poses)
   predicted_path = os.path.join(DATA_PATH, "predicted_poses.npy")
   metrics_path = os.path.join(DATA_PATH, "pose_metrics.json")
+  metadata_path = os.path.join(DATA_PATH, "predicted_poses.json")
+  if prediction_source_fingerprints(DATA_PATH) != source_fingerprints:
+    raise RuntimeError("Recording inputs changed during post-processing; predictions were not saved")
+  if os.path.exists(metadata_path):
+    os.remove(metadata_path)
   np.save(predicted_path, predicted_poses)
+  digest = file_sha256(predicted_path)
+  with open(metadata_path, "w", encoding="utf-8") as f:
+    json.dump({"version": 2, "frame": "initial_vehicle_carla", "rotation": "carla_rpy_deg", "sha256": digest, "sources": source_fingerprints}, f, indent=2)
   with open(metrics_path, "w", encoding="utf-8") as f:
     json.dump(metrics, f, indent=2)
 

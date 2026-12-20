@@ -1,5 +1,6 @@
 numpy
 opencv-python==4.13.0.92
-carla==0.9.16
+./third_party/carla/carla-1.0-cp312-cp312-linux_x86_64.whl
 open3d
 tqdm
+h5py
