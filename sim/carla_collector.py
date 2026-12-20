@@ -17,6 +17,12 @@ import numpy as np
 from carla_config import *
 from helpers import *
 from hevc_writer import HEVCWriter
+try:
+  from scenario_targeting import EpisodeMeasurements, SCENARIOS, motorway_roads, waypoint_at
+except ModuleNotFoundError as error:
+  if error.name != "scenario_targeting":
+    raise
+  from sim.scenario_targeting import EpisodeMeasurements, SCENARIOS, motorway_roads, waypoint_at
 
 
 OUT_PATH = os.getenv("OUT_PATH")
@@ -27,8 +33,15 @@ os.makedirs(OUT_PATH, exist_ok=True)
 
 RENDER = int(os.getenv("RENDER", 0))
 
-MAP = int(os.getenv("MAP", 0))
-curr_map = MAPS[MAP]
+MAP_NAME = os.getenv("MAP_NAME")
+MAP = int(os.getenv("MAP", 0)) if not MAP_NAME else None
+curr_map = MAP_NAME or MAPS[MAP]
+HIGHWAY_MODE = os.getenv("HIGHWAY_MODE", "0") == "1"
+EDGE_SCENARIO = os.getenv("EDGE_SCENARIO", "none").lower()
+if EDGE_SCENARIO not in SCENARIOS:
+  raise ValueError(f"Unknown EDGE_SCENARIO: {EDGE_SCENARIO}")
+if HIGHWAY_MODE and curr_map.rsplit("/", 1)[-1] not in ("Town04", "Town06", "Town04_Opt", "Town06_Opt"):
+  raise ValueError("HIGHWAY_MODE=1 requires Town04 or Town06")
 
 WEATHER_KEY = os.getenv("WEATHER", "CloudyNoon")
 WEATHER = WEATHERS[WEATHER_KEY]
@@ -231,6 +244,15 @@ def spawn_ego_vehicle(world, traffic_manager):
     vehicle_bp = random.choice(bp_lib.filter("vehicle.tesla.*"))
 
   spawn_points = world.get_map().get_spawn_points()
+  if HIGHWAY_MODE:
+    carla_map = world.get_map()
+    roads = motorway_roads(carla_map)
+    if not roads:
+      raise RuntimeError("Highway targeting unavailable: no fully motorway-labelled OpenDRIVE roads")
+    spawn_points = [point for point in spawn_points
+                    if (wp := waypoint_at(carla_map, point.location)) is not None and wp.road_id in roads]
+    if not spawn_points:
+      raise RuntimeError("Highway targeting unavailable: no spawn point on labelled motorway")
   random.shuffle(spawn_points)
 
   vehicle = None
@@ -523,6 +545,8 @@ def mainloop(world, vehicle, traffic_manager, view_queues, imu_queue, gnss_queue
     carla_map = world.get_map()
     try:
       for frame_index in (t := trange(int(REC_TIME / FIXED_DELTA_SECONDS))):
+        if "measurements" in progress:
+          progress["measurements"].act(frame_index, vehicle, vehicles, walkers, walker_controllers, traffic_manager)
         carla_frame = world.tick()
         images = {view: tuple(get_sensor_for_frame(q, carla_frame) for q in queues)
                   for view, queues in view_queues.items()}
@@ -587,6 +611,8 @@ def mainloop(world, vehicle, traffic_manager, view_queues, imu_queue, gnss_queue
                                imu.gyroscope.x, imu.gyroscope.y, imu.gyroscope.z, imu.compass])
         records["gnss"].append([gnss.latitude, gnss.longitude, gnss.altitude])
         records["commands"].append(command)
+        if "measurements" in progress:
+          progress["measurements"].observe(frame_index, vehicle, speed, traffic_manager)
         progress["frame_count"] += 1
         if frame_index % FPS == 0:
           t.set_description(f"CARLA frame {carla_frame} | speed={speed:.2f} m/s | desire={DESIRE[desire]}")
@@ -703,6 +729,8 @@ def carla_main():
     metadata["actor_counts"] = {"traffic_vehicles": len(vehicles), "walkers": len(walkers),
                                 "walker_controllers": len(walker_controllers),
                                 "traffic_vehicles_requested": traffic_requested}
+    metadata["targeting"] = {"highway_mode": HIGHWAY_MODE, "edge_scenario": EDGE_SCENARIO,
+                             "measurements": progress["measurements"].report() if "measurements" in progress else None}
     with open(os.path.join(OUT_PATH, "metadata.json"), "x" if exclusive else "w", encoding="utf-8") as file:
       json.dump(metadata, file, indent=2, allow_nan=False)
       file.write("\n")
@@ -732,6 +760,10 @@ def carla_main():
       sensors,
     ) = init_carla()
     metadata["weather_parameters"] = weather_values(world.get_weather())
+    loaded_map = getattr(world.get_map(), "name", None)
+    metadata["loaded_map"] = loaded_map if isinstance(loaded_map, str) else None
+    progress["measurements"] = EpisodeMeasurements(world.get_map(), EDGE_SCENARIO, FIXED_DELTA_SECONDS, carla,
+                                                    10.0 if EDGE_MODE else 0.0)
 
     (
       camera,
@@ -780,6 +812,8 @@ def carla_main():
   finally:
     active_exception = sys.exc_info()[1]
     close_errors = []
+    if "measurements" in progress and traffic_manager is not None:
+      progress["measurements"].release(traffic_manager)
     for view, writer in writers.items():
       try:
         writer.close()
